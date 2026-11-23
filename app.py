@@ -841,6 +841,45 @@ def process(scores, lookups):
     return mapped, skips
 
 
+def _session_key(score):
+    """Identify the shooting session an ExpertArcher score belongs to.
+
+    ExpertArcher sometimes returns the same session several times: exact copies,
+    and earlier versions of a score that was later corrected (e.g. 510 then
+    511), all sharing the archer, the full millisecond timestamp and the round.
+    The archer id is used where present, falling back to the name. Bow type is
+    deliberately not part of the key, so a session corrected to a different bow
+    is still recognised as the same session.
+    """
+    archer = score.get("archerId")
+    return (archer if archer is not None else score.get("name"),
+            score.get("date"), score.get("round"))
+
+
+def drop_superseded_versions(scores):
+    """Keep only the last version of each session, returning (kept, ignored).
+
+    Later entries in the ExpertArcher response win -- they are treated as the
+    corrections. `kept` preserves the order in which sessions first appear.
+    `ignored` is a Counter of (archer name, round, day) -> number of versions
+    dropped, ready for the report (exact copies and superseded versions alike).
+    """
+    latest = {}
+    versions = Counter()
+    for score in scores:
+        key = _session_key(score)
+        latest[key] = score          # re-assigning keeps first position, last value
+        versions[key] += 1
+
+    ignored = Counter()
+    for key, count in versions.items():
+        if count > 1:
+            score = latest[key]
+            day = str(score.get("date") or "").split("T")[0]
+            ignored[(score.get("name", "?"), score.get("round", "?"), day)] += count - 1
+    return list(latest.values()), ignored
+
+
 def filter_by_name(scores, include_name, exclude_name):
     """Filter fetched scores by ExpertArcher name (exact, case-sensitive match).
 
@@ -856,14 +895,27 @@ def filter_by_name(scores, include_name, exclude_name):
     return scores
 
 
-def print_report(total_read, mapped, skips):
-    """Print a human-readable summary of what was parsed and what was skipped."""
+def print_report(total_read, mapped, skips, ignored):
+    """Print a human-readable summary of what was parsed and what was skipped.
+
+    `ignored` is the Counter from drop_superseded_versions: the ExpertArcher
+    duplicates dropped before mapping, reported as a count per archer/round/day.
+    """
     print("=" * 60)
     print("ExpertArcher -> Golden Records: processing report")
     print("=" * 60)
-    print(f"Records read:    {total_read}")
-    print(f"Records parsed:  {len(mapped)}")
-    print(f"Records skipped: {len(skips)}")
+    print(f"Records read:     {total_read}")
+    if ignored:
+        print(f"Versions ignored: {sum(ignored.values())}")
+    print(f"Records parsed:   {len(mapped)}")
+    print(f"Records skipped:  {len(skips)}")
+
+    if ignored:
+        print("\nDUPLICATE VERSIONS IGNORED (last version kept)")
+        print("=" * 60)
+        for (archer, round_name, day), count in sorted(ignored.items()):
+            print(f"    - {archer}  |  {round_name}  |  {day}  |  "
+                  f"{count} version{'' if count == 1 else 's'} ignored")
 
     if not skips:
         print("\nAll records mapped successfully.")
@@ -1080,8 +1132,12 @@ def main(argv=None):
             print(f"Excluded name '{args.exclude_name}': {len(scores)} of "
                   f"{before} score(s) remain.")
 
-    mapped, skips = process(scores, lookups)
-    print_report(len(scores), mapped, skips)
+    # ExpertArcher can return one session several times (copies and superseded
+    # versions); keep the last of each before mapping, so every output agrees.
+    unique_scores, ignored = drop_superseded_versions(scores)
+
+    mapped, skips = process(unique_scores, lookups)
+    print_report(len(scores), mapped, skips, ignored)
 
     # --csv writes a Golden Records bulk-import file and submits nothing. This
     # is the route for large historical imports, where the per-record API path

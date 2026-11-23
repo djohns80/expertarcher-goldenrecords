@@ -60,11 +60,41 @@ States:
         BackoffRate: 2
         MaxDelaySeconds: 60
         JitterStrategy: FULL
-    # Held in a variable, not the state output: the reference fetches run
-    # between here and ProcessScores and would each have to forward it.
+    # ExpertArcher can return one session several times: exact copies, and
+    # earlier versions of a corrected score (e.g. 510 then 511). Group the
+    # records by session -- archer id (or name), full timestamp, round; bow type
+    # is deliberately not part of the key -- in response order, so
+    # DedupeScores can keep the last version of each.
+    Output: >-
+      {%
+        $reduce([$states.result.ResponseBody], function($acc, $s) {(
+          $key := $string($exists($s.archerId) ? $s.archerId : $s.name) & '|' & $string($s.date) & '|' & $string($s.round);
+          $seen := $lookup($acc, $key);
+          $merge([$acc, { $key: $append($exists($seen) ? $seen : [], [$s]) }])
+        )}, {})
+      %}
+    Next: DedupeScores
+
+  # The last version of each session wins (later entries are the corrections);
+  # the rest are counted per archer / round / day for the report.
+  # Held in variables, not the state output: the reference fetches run between
+  # here and ProcessScores and would each have to forward them.
+  DedupeScores:
+    Type: Pass
     Assign:
       scores: >-
-        {% [$states.result.ResponseBody] %}
+        {% [$each($states.input, function($versions) { $versions[-1] })] %}
+      ignoredVersions: >-
+        {%
+          [$each($states.input, function($versions) {
+            $count($versions) > 1 ? {
+              'archer': $versions[-1].name & '',
+              'round': $versions[-1].round & '',
+              'date': $substringBefore($versions[-1].date & '', 'T'),
+              'ignored': $count($versions) - 1
+            }
+          })]
+        %}
     Next: HaveScores
 
   # Nothing to submit means none of the reference data is needed, so an empty
@@ -727,6 +757,22 @@ States:
       rejected: "{% $count($outcomes[state = 'rejected']) %}"
       skipped: "{% $count($outcomes[state = 'skipped']) %}"
       previewed: "{% $count($outcomes[state = 'dryRun']) %}"
+      ignored: "{% $sum([$ignoredVersions.ignored]) %}"
+      # One line per archer / round / day, summing the versions DedupeScores
+      # dropped (two sessions of one round on one day share a line).
+      ignoredLines: >-
+        {%
+          (
+            $totals := $reduce($ignoredVersions, function($acc, $r) {(
+              $key := $r.archer & '  |  ' & $r.round & '  |  ' & $r.date;
+              $seen := $lookup($acc, $key);
+              $merge([$acc, { $key: ($exists($seen) ? $seen : 0) + $r.ignored }])
+            )}, {});
+            $join($sort([$each($totals, function($n, $label) {
+              '\t' & $label & '  |  ' & $n & ' version' & ($n = 1 ? '' : 's') & ' ignored'
+            })]), '\n')
+          )
+        %}
       skipLines: >-
         {%
           (
@@ -795,12 +841,14 @@ States:
           $join([
             $dryRun ? 'DRY RUN -- nothing was submitted to Golden Records.',
             'Window: ' & ($dateFrom = '' ? '(no lower bound)' : $dateFrom) & ' to ' & ($dateTo = '' ? '(no upper bound)' : $dateTo),
-            'Records read: ' & $count($outcomes),
+            'Records read: ' & ($count($outcomes) + $ignored),
+            $ignored > 0 ? 'Duplicate versions ignored (last version kept): ' & $ignored,
             $dryRun ? 'Would submit: ' & $previewed : 'Submitted: ' & $submitted,
             $duplicates > 0 ? 'Duplicates (already in Golden Records): ' & $duplicates,
             $rejected > 0 ? 'Rejected: ' & $rejected,
             $skipped > 0 ? 'Skipped: ' & $skipped,
             $skipped = 0 and $rejected = 0 ? 'No problems to report.',
+            $ignored > 0 ? '\nDUPLICATE VERSIONS IGNORED (last version kept)\n==============================================\n\n' & $ignoredLines,
             $skipped > 0 ? '\nSKIPPED RECORDS BY REASON\n=========================\n\n' & $skipLines,
             $rejected > 0 ? '\nSUBMISSION ERRORS\n=================\n\n' & $rejectLines,
             $dryRun and $previewed > 0 ? '\nRECORDS THAT WOULD BE SUBMITTED\n===============================\n\n' & $previewLines
@@ -810,7 +858,8 @@ States:
       {%
         {
           'dryRun': $dryRun,
-          'read': $count($outcomes),
+          'read': $count($outcomes) + $ignored,
+          'ignored': $ignored,
           'submitted': $submitted,
           'duplicates': $duplicates,
           'rejected': $rejected,

@@ -41,13 +41,19 @@ The pipeline lives in `main()`:
 2. **Fetch the scores from ExpertArcher** (`fetch_scores`) for the `--from` /
    `--to` window, optionally filtered by archer name (`--include-name` /
    `--exclude-name`).
-3. **Map each score** to a Golden Records record (`transform_score`), resolving
+3. **Drop duplicate versions** (`drop_superseded_versions`). ExpertArcher
+   sometimes returns one session several times — exact copies, and earlier
+   versions of a corrected score. Records sharing the archer, the full
+   timestamp and the round are one session; the **last** one in the response
+   is kept and the rest are counted in the report.
+4. **Map each score** to a Golden Records record (`transform_score`), resolving
    round / bow-type / member / age-group names to ids (`resolve`).
-4. **Report** what mapped and what was skipped, and why (`print_report`).
-5. **Submit** the mapped records to Golden Records (`submit_records`), unless
+5. **Report** what mapped, what was skipped and why, and which duplicate
+   versions were ignored (`print_report`).
+6. **Submit** the mapped records to Golden Records (`submit_records`), unless
    `--dry-run` was given — or, with `--csv PATH`, write them to a bulk-import
    file instead of submitting (see [Bulk import via CSV](#bulk-import-via-csv)).
-6. **Report the submission outcome** (`report_submission`): accepted /
+7. **Report the submission outcome** (`report_submission`): accepted /
    duplicate / error counts, errors grouped by type, with full per-record
    detail written to the error log. See [Submission results](#submission-results).
 
@@ -196,9 +202,14 @@ Beyond these, the reference-file locations (`--members`, `--age-groups`,
 ============================================================
 ExpertArcher -> Golden Records: processing report
 ============================================================
-Records read:    409
-Records parsed:  358
-Records skipped: 51
+Records read:     409
+Versions ignored: 2
+Records parsed:   356
+Records skipped:  51
+
+DUPLICATE VERSIONS IGNORED (last version kept)
+============================================================
+    - Dan Johns  |  WA 18m  |  2026-11-22  |  2 versions ignored
 
 SKIPPED RECORDS BY REASON
 ============================================================
@@ -224,6 +235,15 @@ record count. Skip categories:
   an age-class mapping in [mappings.yaml](mappings.yaml) (e.g. `"Master": "50+"`)
   or fix it in ExpertArcher.
 - **Invalid number / date** — a required field was missing or unparseable.
+
+**Duplicate versions ignored** are not skips — the session *is* submitted, using
+the last version ExpertArcher returned for it. ExpertArcher can return the same
+session (same archer id, same millisecond timestamp, same round) more than once:
+exact copies, and earlier versions of a score that was later corrected (e.g. 510
+followed by 511). Only the last is kept, so a corrected score is not submitted
+twice, and each archer/round/day gets one line with the number of versions
+dropped. Bow type is not part of the match, so a session corrected to another
+bow is still one session.
 
 ## Submitting scores
 

@@ -59,7 +59,9 @@ first discovered by a run failing. There is no local checker; use `--input
 ```
 Prepare                 read the name mappings from SSM, derive the date window
   ↓
-FetchScores             1 GET to ExpertArcher for the window
+FetchScores             1 GET to ExpertArcher for the window, grouped by session
+  ↓
+DedupeScores            keep the last version of each session, count the rest
   ↓
 HaveScores              empty window? → Done, having called Golden Records
   ↓                     not once
@@ -90,6 +92,13 @@ circuit: silence now means either "nothing was shot" or "the run failed" (see
 `HaveScores`'s `Default` at `BuildReport` and initialise `outcomes` to `[]` in
 `Prepare` — `BuildReport` reads that variable and it is otherwise only assigned
 by `ProcessScores`.
+
+**Duplicate versions are dropped before anything else.** ExpertArcher can
+return the same session more than once — exact copies, and earlier versions of
+a corrected score. `FetchScores` groups the response by archer id (or name),
+full timestamp and round, and `DedupeScores` keeps the **last** record of each
+group (the same rule as `app.py`'s `drop_superseded_versions`), assigning the
+dropped counts to `$ignoredVersions` for the report.
 
 The score list is held in the `$scores` variable rather than passed along as
 state output, because the reference fetches now sit between `FetchScores` and
@@ -254,9 +263,13 @@ aws ssm get-parameter --name /hb-score-sync/name-mappings --region eu-west-2 \
 
 ## Operating it
 
-**Reading the report.** Counts first, then up to three sections, each with its
+**Reading the report.** Counts first, then up to four sections, each with its
 entries grouped and counted so a problem affecting 30 records is one line:
 
+- `DUPLICATE VERSIONS IGNORED (last version kept)` — one line per archer /
+  round / day with the number of ExpertArcher versions dropped, e.g.
+  `Dan Johns  |  WA 18m  |  2026-11-22  |  2 versions ignored`. The session itself
+  was still processed, using the last version. `Records read` includes them.
 - `SKIPPED RECORDS BY REASON` — one block per reason (`unmatched round`,
   `invalid number`, …), and within it one line per distinct problem with
   `(N records)`. Same collapsing as `app.py`'s report. Sections and the lines
